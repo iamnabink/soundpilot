@@ -19,6 +19,9 @@ nonisolated struct TapResources {
     var aggregateDeviceID: AudioObjectID = .unknown
     var deviceProcID: AudioDeviceIOProcID?
     var tapDescription: CATapDescription?
+    /// Whether the aggregate was built with drift compensation on its sub-tap. Lets the
+    /// controller detect when a default-device change has made that choice wrong.
+    var tapDriftCompensated: Bool = false
 
     /// Whether these resources are currently active
     var isActive: Bool {

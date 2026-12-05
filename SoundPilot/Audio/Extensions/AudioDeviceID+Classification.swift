@@ -57,6 +57,11 @@ nonisolated extension AudioDeviceID {
         return t == .bluetooth || t == .bluetoothLE
     }
 
+    /// Clock domain ID; devices sharing a non-zero domain run off the same clock. 0 = unknown.
+    func readClockDomain() -> UInt32 {
+        (try? read(kAudioDevicePropertyClockDomain, defaultValue: UInt32(0))) ?? 0
+    }
+
     func isHidden() -> Bool {
         (try? readBool(kAudioDevicePropertyIsHidden)) ?? false
     }

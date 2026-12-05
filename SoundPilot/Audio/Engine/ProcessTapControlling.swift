@@ -32,6 +32,7 @@ protocol ProcessTapControlling: AnyObject, Sendable {
     var tapSourceDeviceUID: String? { get }
     func refreshTapSource(_ preferredDeviceUID: String?) async throws
     func recreateForOutputRateChange() async throws
+    func refreshClockSyncIfNeeded() async throws
 }
 
 extension ProcessTapControlling {
@@ -61,6 +62,10 @@ extension ProcessTapControlling {
     }
 
     func recreateForOutputRateChange() async throws {
+        // Default no-op for mocks that don't override
+    }
+
+    func refreshClockSyncIfNeeded() async throws {
         // Default no-op for mocks that don't override
     }
 }

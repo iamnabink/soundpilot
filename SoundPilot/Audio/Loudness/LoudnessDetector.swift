@@ -1,4 +1,5 @@
 import Foundation
+import Accelerate
 
 /// Measures signal loudness using a ring-buffer RMS estimator and applies
 /// asymmetric attack/release envelope smoothing in the dB domain.
@@ -70,6 +71,14 @@ final class LoudnessDetector: @unchecked Sendable {
         writeIndex += 1
         if writeIndex == windowSamples {
             writeIndex = 0
+            // Re-sync the running sum once per window: Float32 add/subtract rounding otherwise
+            // accumulates without bound over hours of playback, skewing the level estimate
+            // (and the applied gain). O(window) every ~400 ms; no allocation, RT-safe.
+            var exact: Float = 0
+            ringBuffer.withUnsafeBufferPointer { buf in
+                vDSP_sve(buf.baseAddress!, 1, &exact, vDSP_Length(buf.count))
+            }
+            runningSquareSum = exact
         }
 
         hopCounter += 1

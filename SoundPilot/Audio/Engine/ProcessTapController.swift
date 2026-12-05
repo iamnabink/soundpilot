@@ -352,12 +352,49 @@ final class ProcessTapController: ProcessTapControlling {
         )
     }
 
-    /// Builds aggregate device description for synchronized multi-device output.
-    /// First device is clock source (no drift compensation), others sync to it via drift compensation.
-    private func buildAggregateDescription(outputUIDs: [String], tapUUID: UUID, name: String) -> [String: Any] {
-        precondition(!outputUIDs.isEmpty, "Must have at least one output device")
+    /// Decides whether the HAL must drift-compensate the process tap against the aggregate's clock.
+    ///
+    /// A process tap runs on the clock of the device the app actually renders to (the tap source:
+    /// the stream-specific device, or the system default output for a stereo-mixdown tap). When that
+    /// device is *not* the aggregate's clock device, the two crystals drift apart (~10–100 ppm). With
+    /// compensation off the HAL's tap buffer slips a little every second until it under/overruns —
+    /// clean at first, then increasingly garbled audio after minutes of playback. This is the
+    /// explicitly-routed-app case: mixdown tap on the default device, output on another device.
+    ///
+    /// When the tap and output share a clock, compensation is left as before: OFF for Bluetooth
+    /// (enabling it there inserts/deletes samples on a phantom offset — rhythmic crackle) and
+    /// virtual sources (burst delivery looks like drift), ON for wired/USB.
+    static func tapNeedsDriftCompensation(
+        tapSourceIsVirtual: Bool,
+        tapClockDeviceUID: String?,
+        outputUIDs: [String],
+        clockDeviceUID: String,
+        clockDomain: (String) -> UInt32,
+        isBluetooth: (String) -> Bool
+    ) -> Bool {
+        if tapSourceIsVirtual { return false }
 
-        let plan = Self.planAggregate(
+        if let tapUID = tapClockDeviceUID {
+            let sharesClock: Bool = {
+                if tapUID == clockDeviceUID || tapUID == outputUIDs.first { return true }
+                let tapDomain = clockDomain(tapUID)
+                return tapDomain != 0 && tapDomain == clockDomain(clockDeviceUID)
+            }()
+            if !sharesClock { return true }
+        }
+
+        return !isBluetooth(clockDeviceUID)
+    }
+
+    /// UID of the device whose clock drives the tap: the stream-specific source, else the
+    /// system default output (where a mixdown-tapped app renders). nil if unresolvable.
+    private func tapClockDeviceUID() -> String? {
+        if let preferredTapSourceDeviceUID { return preferredTapSourceDeviceUID }
+        return try? AudioDeviceID.readDefaultOutputDevice().readDeviceUID()
+    }
+
+    private func resolveAggregatePlan(for outputUIDs: [String]) -> AggregatePlan {
+        Self.planAggregate(
             outputUIDs: outputUIDs,
             expand: { uid in
                 // If this output is a user aggregate, return its hardware sub-devices so they can
@@ -368,6 +405,28 @@ final class ProcessTapController: ProcessTapControlling {
                 audioDeviceID(for: uid)?.streamCount(scope: kAudioObjectPropertyScopeOutput) ?? 0
             }
         )
+    }
+
+    /// Sub-tap drift comp for the current tap source against `clockDeviceUID`. Unresolvable devices
+    /// count as Bluetooth (less wrong on an unknown BT device) and as clock domain 0 (unknown).
+    private func desiredTapDriftCompensation(outputUIDs: [String], clockDeviceUID: String) -> Bool {
+        Self.tapNeedsDriftCompensation(
+            tapSourceIsVirtual: isTapSourceVirtual(),
+            tapClockDeviceUID: tapClockDeviceUID(),
+            outputUIDs: outputUIDs,
+            clockDeviceUID: clockDeviceUID,
+            clockDomain: { [self] uid in audioDeviceID(for: uid)?.readClockDomain() ?? 0 },
+            isBluetooth: { [self] uid in audioDeviceID(for: uid)?.isBluetoothDevice() ?? true }
+        )
+    }
+
+    /// Builds aggregate device description for synchronized multi-device output.
+    /// First device is clock source (no drift compensation), others sync to it via drift compensation.
+    /// Also returns whether the sub-tap is drift-compensated, so the caller can record it.
+    private func buildAggregateDescription(outputUIDs: [String], tapUUID: UUID, name: String) -> (description: [String: Any], tapDriftCompensated: Bool) {
+        precondition(!outputUIDs.isEmpty, "Must have at least one output device")
+
+        let plan = resolveAggregatePlan(for: outputUIDs)
 
         if plan.subDeviceUIDs != outputUIDs {
             logger.info("Flattened output \(outputUIDs, privacy: .public) → sub-devices \(plan.subDeviceUIDs, privacy: .public) (stacked=\(plan.isStacked))")
@@ -384,15 +443,19 @@ final class ProcessTapController: ProcessTapControlling {
             ])
         }
 
-        // Sub-tap drift comp must be OFF when the tap source and output share a clock domain:
-        // Bluetooth (tap and output both follow the BT clock — enabling it makes the HAL insert/
-        // delete a sample on the ~50ppm BT-vs-crystal offset every ~0.7s, the rhythmic call crackle)
-        // and virtual sources (burst delivery looks like drift). ON for wired/USB where the crystal
-        // domains genuinely differ. Defaults OFF on an unresolvable device (less wrong on unknown BT).
-        let isPrimaryBTOutput = audioDeviceID(for: plan.clockDeviceUID)?.isBluetoothDevice() ?? true
-        let tapDriftCompensation = !isTapSourceVirtual() && !isPrimaryBTOutput
+        let tapDriftCompensation = desiredTapDriftCompensation(outputUIDs: outputUIDs, clockDeviceUID: plan.clockDeviceUID)
+        logger.info("Tap drift compensation \(tapDriftCompensation ? "ON" : "OFF") (tap clock \(self.tapClockDeviceUID() ?? "unknown", privacy: .public) → output clock \(plan.clockDeviceUID, privacy: .public))")
 
-        return [
+        var subTap: [String: Any] = [
+            kAudioSubTapDriftCompensationKey: tapDriftCompensation,
+            kAudioSubTapUIDKey: tapUUID.uuidString
+        ]
+        if tapDriftCompensation {
+            // Highest-quality resampler: drift is corrected by smooth SRC, not audible sample slips.
+            subTap[kAudioSubTapDriftCompensationQualityKey] = UInt32(kAudioAggregateDriftCompensationMaxQuality)
+        }
+
+        let description: [String: Any] = [
             kAudioAggregateDeviceNameKey: name,
             kAudioAggregateDeviceUIDKey: UUID().uuidString,
             kAudioAggregateDeviceMainSubDeviceKey: plan.clockDeviceUID,
@@ -403,13 +466,9 @@ final class ProcessTapController: ProcessTapControlling {
             kAudioAggregateDeviceIsStackedKey: plan.isStacked,
             kAudioAggregateDeviceTapAutoStartKey: true,
             kAudioAggregateDeviceSubDeviceListKey: subDevices,
-            kAudioAggregateDeviceTapListKey: [
-                [
-                    kAudioSubTapDriftCompensationKey: tapDriftCompensation,
-                    kAudioSubTapUIDKey: tapUUID.uuidString
-                ]
-            ]
+            kAudioAggregateDeviceTapListKey: [subTap]
         ]
+        return (description, tapDriftCompensation)
     }
 
     private func isTapSourceVirtual() -> Bool {
@@ -599,7 +658,7 @@ final class ProcessTapController: ProcessTapControlling {
 
         // Build multi-device aggregate description
         // First device is clock source, others have drift compensation for sync
-        let description = buildAggregateDescription(
+        let (description, tapDriftCompensated) = buildAggregateDescription(
             outputUIDs: targetDeviceUIDs,
             tapUUID: tapDesc.uuid,
             name: "SoundPilot-\(app.id)"
@@ -613,6 +672,7 @@ final class ProcessTapController: ProcessTapControlling {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(err), userInfo: [NSLocalizedDescriptionKey: "Failed to create aggregate device: \(err)"])
         }
         primaryResources.aggregateDeviceID = aggID
+        primaryResources.tapDriftCompensated = tapDriftCompensated
         CrashGuard.trackDevice(aggID)
 
         guard primaryResources.aggregateDeviceID.waitUntilReady(timeout: 2.0) else {
@@ -797,6 +857,35 @@ final class ProcessTapController: ProcessTapControlling {
         logger.info("[REFRESH] Tap source refresh complete for \(self.app.name)")
     }
 
+    /// Rebuilds the aggregate (crossfaded) when the tap's clock relationship to the output has
+    /// changed since it was built. A mixdown tap follows the system default output, so a default
+    /// change can turn "same clock, no compensation" into two drifting clocks with no compensation —
+    /// which stays clean for a while, then distorts as the tap buffer slips. No-op when unchanged.
+    func refreshClockSyncIfNeeded() async throws {
+        guard activated, !isSwitching, let primaryUID = currentDeviceUIDs.first else { return }
+        let allUIDs = currentDeviceUIDs
+        let clockUID = resolveAggregatePlan(for: allUIDs).clockDeviceUID
+        let desired = desiredTapDriftCompensation(outputUIDs: allUIDs, clockDeviceUID: clockUID)
+        guard desired != primaryResources.tapDriftCompensated else { return }
+
+        logger.info("[CLOCK] \(self.app.name): tap drift compensation \(self.primaryResources.tapDriftCompensated ? "ON" : "OFF") → \(desired ? "ON" : "OFF"), rebuilding aggregate")
+
+        crossfadeTask?.cancel()
+        crossfadeTask = Task {
+            try await performCrossfadeSwitch(to: primaryUID, allDeviceUIDs: allUIDs)
+        }
+        do {
+            try await crossfadeTask!.value
+        } catch is CancellationError {
+            return
+        } catch {
+            logger.warning("[CLOCK] Crossfade failed, using destructive switch: \(error.localizedDescription)")
+            guard primaryResources.tapDescription != nil else { throw CrossfadeError.noTapDescription }
+            try await performDestructiveDeviceSwitch(to: primaryUID, allDeviceUIDs: allUIDs)
+        }
+        crossfadeTask = nil
+    }
+
     /// Tears down the tap and releases all CoreAudio resources.
     /// Safe to call multiple times - subsequent calls are no-ops.
     private var _invalidating = false
@@ -974,7 +1063,7 @@ final class ProcessTapController: ProcessTapControlling {
         logger.debug("[CROSSFADE] Created secondary tap #\(tapID)")
 
         // Build multi-device aggregate description using helper
-        let description = buildAggregateDescription(
+        let (description, tapDriftCompensated) = buildAggregateDescription(
             outputUIDs: outputUIDs,
             tapUUID: tapDesc.uuid,
             name: "SoundPilot-\(app.id)-secondary"
@@ -989,6 +1078,7 @@ final class ProcessTapController: ProcessTapControlling {
             throw CrossfadeError.aggregateCreationFailed(err)
         }
         secondaryResources.aggregateDeviceID = aggID
+        secondaryResources.tapDriftCompensated = tapDriftCompensated
         CrashGuard.trackDevice(aggID)
 
         guard secondaryResources.aggregateDeviceID.waitUntilReady(timeout: 2.0) else {
@@ -1188,7 +1278,7 @@ final class ProcessTapController: ProcessTapControlling {
         newResources.tapID = tapID
 
         // Build multi-device aggregate description using helper
-        let description = buildAggregateDescription(
+        let (description, tapDriftCompensated) = buildAggregateDescription(
             outputUIDs: outputUIDs,
             tapUUID: newTapDesc.uuid,
             name: "SoundPilot-\(app.id)"
@@ -1202,6 +1292,7 @@ final class ProcessTapController: ProcessTapControlling {
             throw CrossfadeError.aggregateCreationFailed(err)
         }
         newResources.aggregateDeviceID = aggID
+        newResources.tapDriftCompensated = tapDriftCompensated
         CrashGuard.trackDevice(aggID)
 
         guard newResources.aggregateDeviceID.waitUntilReady(timeout: 2.0) else {

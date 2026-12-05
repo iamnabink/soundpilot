@@ -1698,6 +1698,7 @@ final class AudioEngine {
                     lastConfirmedDefaultUID = newDefaultUID
                     lastAutoSwitchOverrideTime = nil
                     routeFollowsDefaultApps(to: newDefaultUID)
+                    refreshExplicitTapClockSync()
                     let deviceName = deviceMonitor.device(for: newDefaultUID)?.name ?? newDefaultUID
                     logger.info("Accepted user change to \(deviceName) (settled >1s)")
                     return
@@ -1760,6 +1761,7 @@ final class AudioEngine {
             // Genuine change to a live device — route followsDefault apps
             lastConfirmedDefaultUID = newDefaultUID
             routeFollowsDefaultApps(to: newDefaultUID)
+            refreshExplicitTapClockSync()
 
             let affectedApps = apps.filter { followsDefault.contains($0.id) }
             if !affectedApps.isEmpty {
@@ -1767,6 +1769,28 @@ final class AudioEngine {
                 logger.info("Default changed to \(deviceName), \(affectedApps.count) app(s) following")
                 if settingsManager.appSettings.showDeviceDisconnectAlerts {
                     showDefaultChangedNotification(newDeviceName: deviceName, affectedApps: affectedApps)
+                }
+            }
+        }
+    }
+
+    /// Explicitly-routed apps use mixdown taps, which run on the default device's clock. When the
+    /// default changes, their tap may now drift against the output with no compensation (audio
+    /// distorts after a while) — rebuild those whose drift-compensation choice no longer holds.
+    private func refreshExplicitTapClockSync() {
+        let explicitTaps = apps.compactMap { app -> (AudioApp, any ProcessTapControlling)? in
+            guard !followsDefault.contains(app.id), let tap = taps[app.id] else { return nil }
+            return (app, tap)
+        }
+        guard !explicitTaps.isEmpty else { return }
+
+        Task {
+            for (app, tap) in explicitTaps {
+                do {
+                    try await tap.refreshClockSyncIfNeeded()
+                    self.applyTapOutputState(to: tap, for: app.id)
+                } catch {
+                    self.logger.error("Failed to refresh clock sync for \(app.name): \(error.localizedDescription)")
                 }
             }
         }
